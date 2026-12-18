@@ -1,6 +1,6 @@
 import { config } from './config';
 
-const { TELEGRAM_API } = config;
+const { TELEGRAM_API, API_URL } = config;
 
 if (!TELEGRAM_API) {
   throw new Error('TELEGRAM_API is not set');
@@ -26,6 +26,11 @@ process.on('uncaughtException', (error) => {
 });
 
 const init = async () => {
+  log.info('Initializing application');
+  log.info('Checking configuration');
+  log.info(`API_URL: ${API_URL}`);
+  log.info(`TELEGRAM_API: ${TELEGRAM_API}`);
+
   try {
     const botController = await initBot(TELEGRAM_API);
 
