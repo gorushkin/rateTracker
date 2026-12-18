@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { config } from '../config';
+import { log } from '../utils';
 
 export type HistoryRate = { date: string; rate: number };
 
@@ -15,7 +16,10 @@ export const getRates = async (): Promise<Response<HistoryData>> => {
 
     return { ok: true, data };
   } catch (error) {
-    console.error('Error fetching rates');
+    log.error('URL: ' + url);
+    log.error(
+      `Error fetching rates: ${error instanceof Error ? error.message : String(error)}`,
+    );
     return { ok: false, error: 'Something went wrong' };
   }
 };
