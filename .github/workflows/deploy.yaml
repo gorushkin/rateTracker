@@ -6,27 +6,29 @@ on:
       - main
   workflow_dispatch:
 
-env:
-  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/${{ vars.APP_NAME }}:latest
-  SSH: ${{vars.SSH_USER}}@${{vars.SSH_HOST}}
+permissions:
+  contents: read
+
+concurrency:
+  group: rate-tracker-production
+  cancel-in-progress: false
 
 jobs:
   update-container:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      packages: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Build and push container
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -37,67 +39,124 @@ jobs:
   deploy:
     needs: update-container
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SSH: ${{ vars.SSH_USER }}@${{ vars.SSH_HOST }}
+      WORK_DIR: ${{ vars.WORK_DIR }}
+      APP_NAME: ${{ vars.APP_NAME }}
+      APP_NETWORK: ${{ vars.APP_NETWORK }}
+      API_URL: ${{ vars.API_URL }}
+      LOG_URL: ${{ vars.LOG_URL }}
+      TELEGRAM_API: ${{ secrets.TELEGRAM_API }}
+      GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      IMAGE_REF: ghcr.io/${{ github.repository_owner }}/${{ vars.APP_NAME }}:${{ github.sha }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v2
-
+      - uses: actions/checkout@v4
+      - name: Check deployment settings
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in SSH WORK_DIR APP_NAME APP_NETWORK API_URL TELEGRAM_API GHCR_TOKEN; do
+            if [[ -z "${!name}" ]]; then
+              echo "Missing deployment setting: $name" >&2
+              exit 1
+            fi
+          done
+          [[ "$WORK_DIR" =~ ^/[A-Za-z0-9/_-]+$ ]]
+          [[ "$APP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
+          [[ "$APP_NETWORK" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]
+          for name in API_URL LOG_URL TELEGRAM_API; do
+            [[ "${!name}" != *$'\n'* ]]
+            [[ "${!name}" != *$'\r'* ]]
+          done
       - name: Set up SSH
-        uses: webfactory/ssh-agent@v0.5.1
+        uses: webfactory/ssh-agent@v0.9.1
         with:
           ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
-
       - name: Add SSH key to known hosts
+        run: ssh-keyscan -H "${{ vars.SSH_HOST }}" >> ~/.ssh/known_hosts
+      - name: Write .env on remote server
+        shell: bash
         run: |
-          ssh-keyscan -H ${{ vars.SSH_HOST }} >> ~/.ssh/known_hosts
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: List directory contents
-        run: ssh $SSH 'ls ${{vars.WORK_DIR}} -la'
-
-      - name: Verify .env file
+          set -euo pipefail
+          umask 077
+          env_file="$RUNNER_TEMP/rate-tracker.env"
+          remote_dir="$WORK_DIR/$APP_NAME"
+          {
+            printf 'TELEGRAM_API=%s\n' "$TELEGRAM_API"
+            printf 'API_URL=%s\n' "$API_URL"
+            printf 'DB_URL=/app/db/sqlite.db\n'
+            if [[ -n "$LOG_URL" ]]; then
+              printf 'LOG_URL=%s\n' "$LOG_URL"
+            fi
+          } > "$env_file"
+          ssh "$SSH" "mkdir -p '$remote_dir/db' && chmod 700 '$remote_dir' && (umask 077; : > '$remote_dir/.env.next')"
+          scp "$env_file" "$SSH:$remote_dir/.env.next"
+          ssh "$SSH" "chmod 600 '$remote_dir/.env.next' && mv '$remote_dir/.env.next' '$remote_dir/.env'"
+      - name: Log in to GHCR on remote server
+        shell: bash
         run: |
-          echo "Checking .env file"
-          ssh $SSH 'pwd'
-          ssh $SSH 'ls ${{vars.WORK_DIR}}'
-          echo "${{vars.WORK_DIR}}/${{vars.APP_NAME}}/.env"
-          ssh $SSH 'cd ${{vars.WORK_DIR}} && cat ${{vars.APP_NAME}}/.env'
-
-      - name: Verify folder
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | ssh "$SSH" "docker login ghcr.io -u '${{ github.actor }}' --password-stdin"
+      - name: Deploy exact image
+        shell: bash
         run: |
-          echo "Checking folder"
-          echo "Listing files in ${{vars.WORK_DIR}}/${{vars.APP_NAME}}:"
-          ssh $SSH 'ls ${{vars.WORK_DIR}}/${{vars.APP_NAME}} -la'
+          set -euo pipefail
+          ssh "$SSH" "bash -s -- '$IMAGE_REF' '$APP_NAME' '$APP_NETWORK' '$WORK_DIR/$APP_NAME'" <<'REMOTE'
+          set -Eeuo pipefail
+          image_ref=$1
+          app_name=$2
+          app_network=$3
+          app_dir=$4
+          previous_name="${app_name}-previous"
+          previous_renamed=false
+          replacement_started=false
 
-      - name: Print command
-        run: |
-          echo "Command to run the container:"
-          ssh $SSH "echo 'docker run \
-            --env-file ${{vars.WORK_DIR}}/${{vars.APP_NAME}}/.env \
-            --pull always \
-            -d --name ${{vars.APP_NAME}} \
+          rollback() {
+            local status=$?
+            trap - EXIT
+            if [[ $replacement_started == true ]]; then
+              docker rm --force "$app_name" >/dev/null 2>&1 || true
+            fi
+            if [[ $previous_renamed == true ]]; then
+              docker start "$previous_name" >/dev/null 2>&1 || true
+              docker rename "$previous_name" "$app_name" >/dev/null 2>&1 || true
+            fi
+            exit "$status"
+          }
+          trap rollback EXIT
+
+          docker pull "$image_ref"
+          if docker container inspect "$app_name" >/dev/null 2>&1; then
+            docker rm --force "$previous_name" >/dev/null 2>&1 || true
+            docker rename "$app_name" "$previous_name"
+            previous_renamed=true
+            docker stop "$previous_name"
+          fi
+
+          replacement_started=true
+          docker run \
+            --detach \
+            --name "$app_name" \
             --restart unless-stopped \
-            -m 256m --memory-swap=512m \
-            --network ${{vars.APP_NETWORK}} \
-            -v ${{vars.WORK_DIR}}/${{vars.APP_NAME}}/db/:/app/db/ \
-            ghcr.io/${{ github.repository_owner }}/${{ vars.APP_NAME }}:latest'"
+            --memory 256m \
+            --memory-swap 512m \
+            --network "$app_network" \
+            --env-file "$app_dir/.env" \
+            --volume "$app_dir/db:/app/db" \
+            "$image_ref"
 
-      - name: Deploy to remote server
-        run: |
-          echo "Deploying to $SSH"
-          ssh $SSH 'docker stop ${{vars.APP_NAME}} && docker rm ${{vars.APP_NAME}} || true'
-          ssh $SSH "docker run \
-            --env-file ${{vars.WORK_DIR}}/${{vars.APP_NAME}}/.env \
-            --pull always \
-            -d --name ${{vars.APP_NAME}} \
-            --restart unless-stopped \
-            -m 256m --memory-swap=512m \
-            --network ${{vars.APP_NETWORK}} \
-            -v ${{vars.WORK_DIR}}/${{vars.APP_NAME}}/db/:/app/db/ \
-            ghcr.io/${{ github.repository_owner }}/${{ vars.APP_NAME }}:latest"
+          sleep 2
+          if [[ $(docker inspect --format '{{.State.Running}}' "$app_name") != true ]]; then
+            echo "Container failed to start: $app_name" >&2
+            exit 1
+          fi
+
+          trap - EXIT
+          if [[ $previous_renamed == true ]]; then
+            docker rm --force "$previous_name" >/dev/null
+          fi
+          echo "Deployed $image_ref"
+          REMOTE
